@@ -1,0 +1,7 @@
+# Changes to anything under .github/ (workflows, scripts, and this file) need
+# approval from a code owner before they can be merged into main. This is only
+# enforced once a ruleset with "Require review from Code Owners" is enabled on
+# main (see "Template Setup" in README.md).
+#
+# Replace this with the GitHub username(s) of the repository administrator(s).
+/.github/ @NathanielJS1541

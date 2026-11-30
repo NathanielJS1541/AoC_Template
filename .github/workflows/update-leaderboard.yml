@@ -1,0 +1,129 @@
+# Updates the Score column of the Contributors table in README.md from an Advent
+# of Code private leaderboard.
+#
+# All the logic lives in .github/scripts/update_leaderboard.py so it can be run
+# and tested locally; this workflow just provides the environment variables,
+# persists the rate limit state between runs, and commits the result.
+#
+# Required secrets, stored in the "leaderboard" environment
+# (Settings -> Environments -> leaderboard -> Environment secrets):
+#   AOC_LEADERBOARD_URL     Private leaderboard JSON URL, including ?view_key=...
+#   AOC_USER_MAP            JSON mapping AoC member IDs to GitHub usernames,
+#                           e.g. {"1234567": "NathanielJS1541"}
+# Optional secret:
+#   LEADERBOARD_DEPLOY_KEY  Private SSH key of a deploy key with write access.
+#                           Needed if main has a ruleset requiring pull
+#                           requests, as the deploy key can be added to the
+#                           ruleset's bypass list (GITHUB_TOKEN cannot).
+#
+# Security:
+# - Secrets are not passed to workflows triggered by pull requests from forks.
+# - Anyone with write access could push a modified copy of this workflow to
+#   their own branch. The "leaderboard" environment only allows the main branch,
+#   so such runs can't read the secrets.
+# - .github/CODEOWNERS plus a ruleset requiring code owner review means changes
+#   to this workflow (or the script) can't reach main without owner approval.
+name: Update leaderboard
+
+on:
+  # Run whenever commits land on main (e.g. a merged pull request).
+  push:
+    branches: [main]
+  # Allow running manually from the Actions tab.
+  workflow_dispatch:
+  # To also update periodically without any pushes, uncomment the following.
+  # Scheduled runs can be delayed by GitHub, and the script's 15 minute guard
+  # still applies.
+  # schedule:
+  #   - cron: "*/15 * 1-25 12 *"
+
+# Serialise runs so the rate limit state can't be raced.
+# Only one run of this workflow executes at a time; one more waits in the queue
+# (any older queued run is replaced by the newest), so two runs can never both
+# read an old timestamp and hit the API.
+concurrency:
+  group: update-leaderboard
+  cancel-in-progress: false
+
+# Write access is needed to push the README commit. Nothing else is required.
+permissions:
+  contents: write
+
+jobs:
+  update:
+    # Skip for pushes to the template itself, and for the initial commit of a
+    # new repository (the push that creates main), as the environment can't
+    # have been set up yet.
+    if: ${{ !github.event.repository.is_template && !github.event.created }}
+    runs-on: ubuntu-latest
+    # Secrets live in this environment, which is restricted to the main branch.
+    environment: leaderboard
+    steps:
+      # Check out the latest main rather than the commit that triggered the
+      # run. A queued run may start after newer commits have landed, and
+      # committing on top of an old commit would make the push fail.
+      # (ubuntu-latest has Python 3 preinstalled, so no setup step is needed.)
+      #
+      # If LEADERBOARD_DEPLOY_KEY is set, it is used for the checkout and the
+      # later push; otherwise checkout falls back to the default GITHUB_TOKEN.
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          ssh-key: ${{ secrets.LEADERBOARD_DEPLOY_KEY }}
+
+      # Restore the timestamp of the last API request from the Actions cache.
+      # Cache entries are immutable, so every run saves under a unique key and
+      # the prefix in restore-keys picks the most recently saved entry.
+      # If nothing is found (first run, or evicted after 7 days unused), the
+      # file doesn't exist and the script will make an API request.
+      - name: Restore last fetch time
+        uses: actions/cache/restore@v4
+        with:
+          path: .aoc-last-fetch
+          key: aoc-last-fetch-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: aoc-last-fetch-
+
+      # Fetch the leaderboard (unless rate limited) and update README.md.
+      # Secrets are passed as environment variables, never as arguments, so
+      # they don't appear in the logs (GitHub also masks them automatically).
+      - name: Update README
+        env:
+          AOC_LEADERBOARD_URL: ${{ secrets.AOC_LEADERBOARD_URL }}
+          AOC_USER_MAP: ${{ secrets.AOC_USER_MAP }}
+        run: python3 .github/scripts/update_leaderboard.py --state-file .aoc-last-fetch
+
+      # Save the timestamp for the next run. always() ensures this happens even
+      # if the script failed after making a request (e.g. an HTTP error), so
+      # failed requests still count towards the 15 minute limit.
+      #
+      # The hash check ensures that the cache is only saved if the
+      # .aoc-last-fetch file has been created.
+      - name: Save last fetch time
+        if: always() && hashFiles('.aoc-last-fetch') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .aoc-last-fetch
+          key: aoc-last-fetch-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # Commit and push README.md if the scores changed. Only README.md is
+      # staged, so the .aoc-last-fetch state file is never committed.
+      #
+      # Pushes made with the default GITHUB_TOKEN don't trigger new workflow
+      # runs, but pushes made with a deploy key do. "[skip ci]" anywhere in the
+      # commit message (here, the body, to keep the subject a conventional
+      # commit) stops this commit triggering another run either way.
+      #
+      # Note: if main has a ruleset requiring pull requests, set
+      # LEADERBOARD_DEPLOY_KEY and add the deploy key to the bypass list.
+      - name: Commit changes
+        run: |
+          if git diff --quiet -- README.md; then
+            echo "No changes to commit."
+            exit 0
+          fi
+          # Commit as the github-actions bot so these commits are easy to spot.
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md
+          git commit -m "docs: update leaderboard scores" -m "[skip ci]"
+          git push
